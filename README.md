@@ -9,7 +9,8 @@ lands them in Postgres, transforms them into a star schema with dbt, and tests
 the result. Orchestrated by Airflow. Everything runs locally with one command.
 
 **Stack:** Python 3.12 · Postgres 16 · Apache Airflow 3.3 (LocalExecutor) ·
-dbt-postgres 1.11 · Docker Compose · GitHub Actions
+dbt-postgres 1.11 · Docker Compose · GitHub Actions · Terraform
+(AWS deployment in progress — see [Deploying to AWS](#deploying-to-aws))
 
 ![The DAG in Airflow](docs/img/airflow-grid.png)
 
@@ -136,7 +137,15 @@ requirements-dev.txt         pytest; runtime images never install it
 
 ci/seed_test_data.sql        deterministic fixture; CI never calls the API
 .github/workflows/           unit tests + dbt tests on every push
-scripts/                     gen_secrets, apply_ddl, psql, dbt, dbt_docs
+scripts/                     gen_secrets, apply_ddl, psql, dbt, dbt_docs, tf
+
+infra/versions.tf            provider pins, default tags, state rationale
+infra/variables.tf           region, budget, admin CIDR (validated)
+infra/budget.tf              the budget alarm, written before anything billable
+infra/network.tf             VPC, subnets, S3 gateway endpoint -- no NAT gateway
+infra/security.tf            security groups: SSH/UI to one IP, DB to the app SG
+infra/s3.tf                  raw-payload bucket: encrypted, private, lifecycled
+infra/iam.tf                 EC2 instance role; no access keys anywhere
 ```
 
 Run the unit tests locally:
@@ -271,7 +280,7 @@ loader out of 96 submitted, and dbt propagated exactly that row.
 
 ## Data quality
 
-**98 automated checks** on every push: 54 Python unit tests and 44 dbt checks,
+**94 automated checks** on every push: 54 Python unit tests and 40 dbt tests,
 as two parallel CI jobs. They are separate jobs because they fail for unrelated
 reasons and only one of them needs a database — a broken parser and a broken
 model should not be reported as the same red X.
@@ -290,7 +299,7 @@ The suite was **mutation-tested** rather than assumed to work. Changing the
 forecast filter from `>` to `>=` failed exactly the boundary test; making
 `normalise_unit` coerce unknown units instead of rejecting them failed four.
 
-### dbt checks (44)
+### dbt tests (40)
 
 | Layer | Enforces |
 |---|---|
@@ -354,6 +363,82 @@ docker compose run --rm ingest --start 2026-08-01 --end 2026-08-31
 Long ranges are split into 31-day windows. One request for a year would produce
 a single enormous JSON document in one raw row: slow to insert, awkward to
 inspect, and all-or-nothing on failure.
+
+---
+
+## Deploying to AWS
+
+**Status: the foundation is written and validated; nothing has been applied.**
+No AWS resources exist yet and nothing has been spent. `terraform validate`
+passes and `terraform fmt -check` is clean. The next step is a `terraform plan`
+against a real account — which is free and creates nothing.
+
+Everything lives in [`infra/`](infra/): nine files, 24 resource declarations, no
+console clicking. It runs through a container, so there is nothing to install:
+
+```bash
+./scripts/tf.sh init
+./scripts/tf.sh plan
+```
+
+### What is declared
+
+| File | What it creates |
+|---|---|
+| `budget.tf` | A monthly budget alarm at 50% and 100% of actual spend, plus 100% of *forecast* |
+| `network.tf` | VPC across two AZs, public and private subnets, and a free S3 gateway endpoint |
+| `security.tf` | SSH and the Airflow UI reachable from one IP only; Postgres only from the app's security group |
+| `s3.tf` | Bucket for raw API payloads: encrypted, public access blocked, incomplete uploads expired |
+| `iam.tf` | An EC2 instance role scoped to that one bucket — no access keys anywhere |
+
+### Three decisions worth defending
+
+**No NAT gateway.** It is roughly $33 a month for plumbing — more than every
+other resource combined, and more than the whole target budget. Most tutorials
+include one without comment. Here the application instance sits in a public
+subnet behind a locked security group, the database sits in private subnets with
+no route to the internet at all, and S3 is reached through a **gateway**
+endpoint, which is free. Interface endpoints are not; they are about $7 a month
+each.
+
+**The budget alarm is written before anything that can cost money.** An alarm
+added after the bill is a post-mortem. It alerts on *forecast* as well as actual
+spend, because once actual spend crosses the line the month is already gone.
+
+**The database rule references a security group, not a CIDR.** The instance's
+private IP changes every time it stops and starts, and the plan is to stop and
+start it nightly to halve the bill. An IP-based rule would break on day two.
+
+Supporting detail: `admin_cidr` refuses `0.0.0.0/0` through a `validation` block
+rather than a comment asking nicely, and every resource carries project and
+environment tags by default — without them an AWS bill is a list of anonymous
+line items.
+
+### What it is expected to cost
+
+Approximate on-demand figures for `us-east-1` at the time of writing, for the
+full stack once compute is added:
+
+| | Running 24/7 | With a nightly stop/start |
+|---|---|---|
+| EC2 `t4g.small` | ~$12 | ~$4 |
+| RDS `db.t4g.micro` | ~$14 | ~$5 |
+| EBS + S3 | ~$2 | ~$2 |
+| NAT gateway | **$0 — not used** | **$0** |
+| **Total** | **~$28/mo** | **~$16/mo** |
+
+ARM (`t4g`) rather than `t3` throughout: the same workload for roughly 20% less.
+Managed Airflow (MWAA) was ruled out on the same grounds — it starts near $350 a
+month, which is an order of magnitude more than the thing it would orchestrate.
+
+### Still to write
+
+RDS and EC2 with a bootstrap script, an EventBridge schedule to stop and start
+them outside working hours, and a GitHub Actions deploy that authenticates
+through OIDC rather than stored access keys.
+
+State is local and gitignored. On a team it would be an S3 backend with a lock
+table; why it is not one here is argued in `infra/versions.tf`.
 
 ---
 
